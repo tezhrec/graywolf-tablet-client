@@ -31,6 +31,7 @@ class GraywolfClient {
       spotFilter: 'all',
       spotSearchQuery: '',
       otaStatus: null,
+      otaError: null,
       botCallsign: 'APRSOTA',
       activeDrawerView: 'chats',
       widescreenRadarOpen: false,
@@ -102,8 +103,8 @@ class GraywolfClient {
     this.fetchOtaStatus().catch(() => {});
     this.fetchOtaSpots().catch(() => {});
 
-    // Polite 30-second polling for APRS OTA spots (aligns with API max-age=30)
-    setInterval(() => this.fetchOtaSpots(), 30000);
+    // Polite 60-second polling for APRS OTA spots (per APRS OTA API handbook)
+    setInterval(() => this.fetchOtaSpots(), 60000);
     // Live countdown and expiration ticker every 10 seconds
     setInterval(() => this.updateSpotCountdowns(), 10000);
 
@@ -2090,10 +2091,17 @@ class GraywolfClient {
         }
         if (this.dom.otaStatusDot && this.dom.otaStatusText) {
           if (data.configured) {
-            this.dom.otaStatusDot.className = 'station-dot online';
-            const clientName = data.client_name ? ` · ${data.client_name}` : '';
             const count = data.ops_count ?? data.spots_count ?? 0;
-            this.dom.otaStatusText.textContent = `APRSOTA Active (${data.token_preview}${clientName}) · ${count} live ops`;
+            if (data.mode === 'live-aprsota' && data.verified === false) {
+              this.dom.otaStatusDot.className = 'station-dot offline';
+              const reason = data.last_error ? ` · ${data.last_error}` : ' · Verification failed';
+              this.dom.otaStatusText.textContent = `APRSOTA Error (${data.token_preview})${reason}`;
+            } else {
+              this.dom.otaStatusDot.className = 'station-dot online';
+              const clientName = data.client_name ? ` · ${data.client_name}` : '';
+              const warnSuffix = data.last_error ? ` · ⚠️ ${data.last_error}` : '';
+              this.dom.otaStatusText.textContent = `APRSOTA Active (${data.token_preview}${clientName}) · ${count} live ops${warnSuffix}`;
+            }
           } else {
             this.dom.otaStatusDot.className = 'station-dot';
             this.dom.otaStatusText.textContent = 'Token Not Set (Using Simulated Mock Ops)';
@@ -2147,6 +2155,7 @@ class GraywolfClient {
         // Support both real schema { generated_at, on_air: [...] } and flat array
         const ops = data.on_air || (Array.isArray(data) ? data : []);
         this.state.spots = ops;
+        this.state.otaError = null;
         this.updateSpotsCounters();
         this.renderSpots();
         this.syncHostFromSpots();
@@ -2157,11 +2166,31 @@ class GraywolfClient {
             : `Updated ${ops.length} live APRSOTA ops`;
           this.showToast(infoMsg, 'info');
         }
+      } else {
+        let errMsg = `HTTP ${res.status}`;
+        try {
+          const errData = await res.json();
+          if (typeof errData?.error === 'string') {
+            errMsg = errData.error;
+          } else if (errData?.error?.message) {
+            errMsg = errData.error.code ? `[${errData.error.code}] ${errData.error.message}` : errData.error.message;
+          }
+        } catch {
+          // ignore JSON parse failure
+        }
+        this.state.otaError = errMsg;
+        console.warn('[FETCH SPOTS HTTP ERROR]', res.status, errMsg);
+        this.renderSpots();
+        if (manual) {
+          this.showToast(`APRS OTA error: ${errMsg}`, 'error');
+        }
       }
     } catch (err) {
+      this.state.otaError = err.message || 'Network error';
       console.warn('[FETCH SPOTS ERROR]', err);
+      this.renderSpots();
       if (manual) {
-        this.showToast('Failed to fetch live ops', 'error');
+        this.showToast(`Failed to fetch live ops: ${this.state.otaError}`, 'error');
       }
     } finally {
       if (manual && this.dom.btnRefreshSpots) {
@@ -2282,6 +2311,18 @@ class GraywolfClient {
     }
   }
 
+  formatOtaReference(reference) {
+    if (!reference) return '';
+    if (typeof reference === 'string') return reference.trim();
+    if (typeof reference === 'object') {
+      const kind = reference.kind ? String(reference.kind).trim().toUpperCase() : '';
+      const code = reference.code ? String(reference.code).trim() : '';
+      if (kind && code) return `${kind} ${code}`;
+      return code || kind;
+    }
+    return '';
+  }
+
   updateSpotsCounters() {
     const myCoords = this.getActiveBeaconCoords();
     let total = 0;
@@ -2299,7 +2340,7 @@ class GraywolfClient {
 
       total++;
       if (op.qsos && op.qsos > 0) qsosCount++;
-      if (op.reference) refCount++;
+      if (this.formatOtaReference(op.reference)) refCount++;
 
       const lat = op.position?.lat ?? op.latitude;
       const lon = op.position?.lon ?? op.longitude;
@@ -2391,16 +2432,17 @@ class GraywolfClient {
       } else if (filter === 'qsos') {
         if (!op.qsos || op.qsos <= 0) return false;
       } else if (filter === 'ref') {
-        if (!op.reference) return false;
+        if (!this.formatOtaReference(op.reference)) return false;
       }
 
-      // Search query across callsign, station, op number, description, grid, country
+      // Search query across callsign, station, op number, description, reference, grid, country
       if (query) {
         const countryName = op.country?.name || '';
         const countryCode = op.country?.code || '';
         const waterName = op.water?.name || '';
         const desc = op.description || op.name || op.comment || '';
-        const text = `${op.callsign || ''} ${op.station || ''} ${op.number || ''} ${desc} ${op.reference || ''} ${op.grid || ''} ${countryName} ${countryCode} ${waterName}`.toLowerCase();
+        const refText = this.formatOtaReference(op.reference);
+        const text = `${op.callsign || ''} ${op.station || ''} ${op.number || ''} ${desc} ${refText} ${op.grid || ''} ${countryName} ${countryCode} ${waterName}`.toLowerCase();
         if (!text.includes(query)) return false;
       }
 
@@ -2420,11 +2462,17 @@ class GraywolfClient {
     });
 
     const html = filtered.length === 0
-      ? `<div class="empty-state-card" style="padding: 24px 16px; text-align: center; color: var(--text-dim);">
-           <div style="font-size: 28px; margin-bottom: 8px;">🛰️</div>
-           <p style="font-size: 14px; font-weight: 700; color: var(--text-muted);">No Active Ops Found</p>
-           <p style="font-size: 12px; margin-top: 4px;">${this.state.spots.length === 0 ? 'Waiting for live activations...' : 'Try selecting another filter tab.'}</p>
-         </div>`
+      ? (this.state.otaError && this.state.spots.length === 0
+        ? `<div class="empty-state-card" style="padding: 24px 16px; text-align: center; color: var(--text-dim);">
+             <div style="font-size: 28px; margin-bottom: 8px;">⚠️</div>
+             <p style="font-size: 14px; font-weight: 700; color: var(--danger, #f87171);">APRS OTA Sync Error</p>
+             <p style="font-size: 12px; margin-top: 4px; word-break: break-word;">${this.escapeHtml(this.state.otaError)}</p>
+           </div>`
+        : `<div class="empty-state-card" style="padding: 24px 16px; text-align: center; color: var(--text-dim);">
+             <div style="font-size: 28px; margin-bottom: 8px;">🛰️</div>
+             <p style="font-size: 14px; font-weight: 700; color: var(--text-muted);">No Active Ops Found</p>
+             <p style="font-size: 12px; margin-top: 4px;">${this.state.spots.length === 0 ? 'Waiting for live activations...' : 'Try selecting another filter tab.'}</p>
+           </div>`)
       : filtered.map(op => this.createSpotCardHtml(op, op._distObj)).join('');
 
     if (this.dom.spotsList) {
@@ -2481,7 +2529,7 @@ class GraywolfClient {
     const opNumber = rawOpNum !== null ? `Op #${rawOpNum}` : '';
     const opKey = rawOpNum !== null ? `${baseCall}:${rawOpNum}` : (op.on_air_at || op.started_at ? `${baseCall}:${op.on_air_at || op.started_at}` : `${baseCall}:current`);
     const isWorked = this.isOpChased(opKey);
-    const ref = this.escapeHtml(op.reference || '');
+    const ref = this.escapeHtml(this.formatOtaReference(op.reference));
     const description = this.escapeHtml(op.description || op.name || op.comment || (op.country?.name ? `${op.country.name}${op.water ? ` · ${op.water.name}` : ''}` : 'APRSOTA Activation'));
     const grid = this.escapeHtml(op.grid || '');
     const qsos = op.qsos ?? 0;

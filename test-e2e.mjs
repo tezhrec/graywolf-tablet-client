@@ -1805,8 +1805,54 @@ if (isChaserCleared(queueHost, 'K3SAR')) {
 }
 console.log('✓ Activation lifecycle reset: New activation cleans slate for future operations');
 
+console.log('\nTesting 32: APRS OTA API v1 Reference Schema, SSID Stripping, and Error Status');
+function formatOtaReference(reference) {
+  if (!reference) return '';
+  if (typeof reference === 'string') return reference.trim();
+  if (typeof reference === 'object') {
+    const kind = reference.kind ? String(reference.kind).trim().toUpperCase() : '';
+    const code = reference.code ? String(reference.code).trim() : '';
+    if (kind && code) return `${kind} ${code}`;
+    return code || kind;
+  }
+  return '';
+}
+
+const potaRef = formatOtaReference({ kind: 'pota', code: 'US-0072' });
+if (potaRef !== 'POTA US-0072') {
+  throw new Error(`Expected "POTA US-0072", got "${potaRef}"`);
+}
+const sotaRef = formatOtaReference({ kind: 'sota', code: 'W3/PW-001' });
+if (sotaRef !== 'SOTA W3/PW-001') {
+  throw new Error(`Expected "SOTA W3/PW-001", got "${sotaRef}"`);
+}
+if (formatOtaReference('K-1234') !== 'K-1234' || formatOtaReference(null) !== '') {
+  throw new Error('formatOtaReference failed for string or null input');
+}
+console.log('✓ op.reference formatting handles OpenAPI v1 { kind, code } objects, strings, and null without [object Object]');
+
+// Verify mock spots return API v1 object references and SSID stripping works on /api/ota/operators/:callsign
+const otaSpecRes = await fetch(`${baseUrl}/api/ota/now`);
+const otaSpecData = await otaSpecRes.json();
+const refOp = (otaSpecData.on_air || []).find(o => o.reference);
+if (!refOp || typeof refOp.reference !== 'object' || !refOp.reference.kind || !refOp.reference.code) {
+  throw new Error('Expected mock /api/ota/now op.reference to be an object { kind, code }: ' + JSON.stringify(refOp?.reference));
+}
+const ssidOpRes = await fetch(`${baseUrl}/api/ota/operators/W1AW-7`);
+if (!ssidOpRes.ok) throw new Error(`SSID operator lookup failed: ${ssidOpRes.status}`);
+const ssidOpData = await ssidOpRes.json();
+if (ssidOpData.callsign !== 'W1AW') {
+  throw new Error(`Expected SSID stripped to W1AW, got ${ssidOpData.callsign}`);
+}
+const statusCheckRes = await fetch(`${baseUrl}/client/ota-status`);
+const statusCheck = await statusCheckRes.json();
+if (!('verified' in statusCheck) || !('last_error' in statusCheck)) {
+  throw new Error('Expected /client/ota-status to include verified and last_error fields');
+}
+console.log('✓ API v1 reference schema, SSID canonicalization, and ota-status verification fields validated');
+
 console.log('\n=========================================');
-console.log('🎉 ALL 31 TEST SUITES PASSED VERIFICATION!');
+console.log('🎉 ALL 32 TEST SUITES PASSED VERIFICATION!');
 console.log('=========================================');
 
 process.exit(0);

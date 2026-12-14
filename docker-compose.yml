@@ -9,6 +9,12 @@ services:
     # If running on macOS/Windows or targeting a remote Graywolf host IP,
     # comment out network_mode and uncomment the 'ports' section below.
     network_mode: host
+    # On DHCP-configured Linux/Pi hosts, Docker may start before dhcpcd writes
+    # /etc/resolv.conf, leaving host-networked containers without DNS servers.
+    # Uncomment and set your LAN router/DNS IP if outbound lookups (e.g. aprsota.org) fail:
+    # dns:
+    #   - 10.0.0.1
+    #   - 1.1.1.1
     # ports:
     #   - "3000:3000"
     environment:

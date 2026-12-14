@@ -790,22 +790,52 @@ function saveConfig(updates) {
 
 let otaNowCache = {
   timestamp: 0,
+  maxAgeMs: 60000,
+  backoffUntil: 0,
   etag: null,
-  data: null
+  data: null,
+  lastError: null
 };
 
 let otaClientCache = {
   token: null,
+  valid: false,
   name: null,
+  error: null,
   timestamp: 0
 };
 
+function parseCacheMaxAgeMs(cacheControlHeader, fallbackMs = 60000) {
+  if (!cacheControlHeader || typeof cacheControlHeader !== 'string') return fallbackMs;
+  const match = cacheControlHeader.match(/max-age=(\d+)/i);
+  if (!match) return fallbackMs;
+  const sec = parseInt(match[1], 10);
+  if (!Number.isFinite(sec) || sec <= 0) return fallbackMs;
+  return sec * 1000;
+}
+
+function extractApiError(body, statusCode) {
+  try {
+    const parsed = JSON.parse(body);
+    if (parsed?.error) {
+      if (typeof parsed.error === 'string') return parsed.error;
+      const code = parsed.error.code ? `[${parsed.error.code}] ` : '';
+      const msg = parsed.error.message || `HTTP ${statusCode}`;
+      return `${code}${msg}`;
+    }
+  } catch {
+    // non-JSON response
+  }
+  return `Upstream HTTP ${statusCode}`;
+}
+
 async function verifyOtaToken(token) {
   if (!token || isMock) {
-    return { valid: false, name: null };
+    return { valid: false, name: null, error: null };
   }
-  if (otaClientCache.token === token && (Date.now() - otaClientCache.timestamp < 300000)) {
-    return { valid: true, name: otaClientCache.name };
+  const cacheTtl = otaClientCache.valid ? 300000 : 15000;
+  if (otaClientCache.token === token && otaClientCache.timestamp && (Date.now() - otaClientCache.timestamp < cacheTtl)) {
+    return { valid: otaClientCache.valid, name: otaClientCache.name, error: otaClientCache.error };
   }
 
   const config = loadConfig();
@@ -834,22 +864,50 @@ async function verifyOtaToken(token) {
             const data = JSON.parse(body);
             otaClientCache = {
               token,
+              valid: true,
               name: data.name || 'APRSOTA Client',
+              error: null,
               timestamp: Date.now()
             };
-            return resolve({ valid: true, name: data.name });
+            return resolve({ valid: true, name: otaClientCache.name, error: null });
           } catch {
-            // ignore
+            // fall through to invalid
           }
         }
-        resolve({ valid: false, name: null });
+        const errMsg = extractApiError(body, upstreamRes.statusCode || 502);
+        otaClientCache = {
+          token,
+          valid: false,
+          name: null,
+          error: errMsg,
+          timestamp: Date.now()
+        };
+        resolve({ valid: false, name: null, error: errMsg });
       });
     });
 
-    upstreamReq.on('error', () => resolve({ valid: false, name: null }));
+    upstreamReq.on('error', err => {
+      const errMsg = `Could not reach aprsota.org: ${err.message}`;
+      otaClientCache = {
+        token,
+        valid: false,
+        name: null,
+        error: errMsg,
+        timestamp: Date.now()
+      };
+      resolve({ valid: false, name: null, error: errMsg });
+    });
     upstreamReq.on('timeout', () => {
       upstreamReq.destroy();
-      resolve({ valid: false, name: null });
+      const errMsg = 'Timed out connecting to aprsota.org';
+      otaClientCache = {
+        token,
+        valid: false,
+        name: null,
+        error: errMsg,
+        timestamp: Date.now()
+      };
+      resolve({ valid: false, name: null, error: errMsg });
     });
     upstreamReq.end();
   });
@@ -864,7 +922,7 @@ const MOCK_OTA_SPOTS = {
       number: 42,
       state: 'on_air',
       description: 'Point State Park 7.032 CW & 144.39 APRS',
-      reference: 'K-1234',
+      reference: { kind: 'pota', code: 'US-1234' },
       grid: 'FN00al',
       position: { lat: 40.4414, lon: -80.0078 },
       country: { code: 'US', name: 'United States of America' },
@@ -886,7 +944,7 @@ const MOCK_OTA_SPOTS = {
       number: 43,
       state: 'on_air',
       description: 'Mount Davis High Point 2m packet & voice',
-      reference: 'W3/PW-001',
+      reference: { kind: 'sota', code: 'W3/PW-001' },
       grid: 'FN09lv',
       position: { lat: 39.7865, lon: -79.1764 },
       country: { code: 'US', name: 'United States of America' },
@@ -958,11 +1016,23 @@ async function handleOtaApi(req, res, pathname, query) {
     const now = Date.now();
     const isManualRefresh = Boolean(query && (typeof query.get === 'function' ? (query.get('refresh') === '1' || query.get('refresh') === 'true') : (query.refresh === '1' || query.refresh === 'true')));
 
-    // Polite cache: serve if refreshed within 30s, unless a manual refresh is requested
-    if (!isManualRefresh && otaNowCache.data && (now - otaNowCache.timestamp < 30000)) {
+    // Polite cache: honor Cache-Control (minimum 60s background cadence per APRS OTA handbook), unless manual refresh
+    const cacheTtlMs = Math.max(otaNowCache.maxAgeMs || 60000, 60000);
+    if (!isManualRefresh && otaNowCache.data && (now - otaNowCache.timestamp < cacheTtlMs)) {
       res.setHeader('X-Cache', 'HIT');
       res.writeHead(200);
       return res.end(JSON.stringify(otaNowCache.data));
+    }
+
+    // Honor active backoff window (429 Retry-After or transient upstream failure) for background polls
+    if (!isManualRefresh && otaNowCache.backoffUntil > now) {
+      if (otaNowCache.data) {
+        res.setHeader('X-Cache', 'STALE-BACKOFF');
+        res.writeHead(200);
+        return res.end(JSON.stringify(otaNowCache.data));
+      }
+      res.writeHead(502);
+      return res.end(JSON.stringify({ error: otaNowCache.lastError || 'APRS OTA upstream temporarily unavailable (backoff active)' }));
     }
 
     // Return mock spots if in mock mode or token not yet configured
@@ -974,7 +1044,7 @@ async function handleOtaApi(req, res, pathname, query) {
         number: mockOtaBotState.hostOpNumber,
         state: 'on_air',
         description: mockOtaBotState.description || 'Portable Activation',
-        reference: 'K-1234',
+        reference: { kind: 'pota', code: 'US-1234' },
         grid: 'FN00al',
         position: { lat: 40.4414, lon: -80.0078 },
         country: { code: 'US', name: 'United States of America' },
@@ -992,7 +1062,10 @@ async function handleOtaApi(req, res, pathname, query) {
 
       otaNowCache = {
         timestamp: now,
+        maxAgeMs: 60000,
+        backoffUntil: 0,
         etag: '"mock-spots-etag"',
+        lastError: null,
         data: {
           ...MOCK_OTA_SPOTS,
           on_air: [...activeHostOp, ...filteredMock]
@@ -1024,8 +1097,13 @@ async function handleOtaApi(req, res, pathname, query) {
       }
 
       const upstreamReq = https.request(options, upstreamRes => {
+        const upstreamMaxAgeMs = parseCacheMaxAgeMs(upstreamRes.headers['cache-control'], 60000);
+
         if (upstreamRes.statusCode === 304 && otaNowCache.data) {
           otaNowCache.timestamp = Date.now();
+          otaNowCache.maxAgeMs = Math.max(upstreamMaxAgeMs, 60000);
+          otaNowCache.backoffUntil = 0;
+          otaNowCache.lastError = null;
           if (!res.headersSent) {
             res.setHeader('X-Cache', '304-REVALIDATED');
             res.writeHead(200);
@@ -1044,7 +1122,10 @@ async function handleOtaApi(req, res, pathname, query) {
               const parsed = JSON.parse(body);
               otaNowCache = {
                 timestamp: Date.now(),
+                maxAgeMs: Math.max(upstreamMaxAgeMs, 60000),
+                backoffUntil: 0,
                 etag: upstreamRes.headers.etag || null,
+                lastError: null,
                 data: parsed
               };
               res.setHeader('X-Cache', isManualRefresh ? 'REFRESHED' : 'MISS');
@@ -1052,27 +1133,35 @@ async function handleOtaApi(req, res, pathname, query) {
               return res.end(JSON.stringify(parsed));
             } catch (err) {
               console.error('[OTA JSON PARSE ERROR]', err);
+              otaNowCache.lastError = `Invalid JSON from aprsota.org: ${err.message}`;
+            }
+          } else {
+            const errMsg = extractApiError(body, upstreamRes.statusCode || 502);
+            otaNowCache.lastError = errMsg;
+
+            if (upstreamRes.statusCode === 429) {
+              const retryAfterSec = parseInt(upstreamRes.headers['retry-after'], 10) || 60;
+              console.warn(`[OTA RATE LIMITED] HTTP 429 from aprsota.org. Backing off for ${retryAfterSec}s`);
+              otaNowCache.backoffUntil = Date.now() + (retryAfterSec * 1000);
+            } else {
+              otaNowCache.backoffUntil = Date.now() + 15000;
             }
           }
 
-          if (upstreamRes.statusCode === 429) {
-            const retryAfterSec = parseInt(upstreamRes.headers['retry-after'], 10) || 60;
-            console.warn(`[OTA RATE LIMITED] HTTP 429 from aprsota.org. Backing off for ${retryAfterSec}s`);
-            otaNowCache.timestamp = Date.now() + (retryAfterSec * 1000) - 60000;
-          }
-
-          if (otaNowCache.data) {
+          if (otaNowCache.data && upstreamRes.statusCode !== 401) {
             res.setHeader('X-Cache', 'STALE-FALLBACK');
             res.writeHead(200);
             return res.end(JSON.stringify(otaNowCache.data));
           }
 
           res.writeHead(upstreamRes.statusCode || 502);
-          res.end(body || JSON.stringify({ error: `Upstream error ${upstreamRes.statusCode}` }));
+          res.end(body || JSON.stringify({ error: otaNowCache.lastError || `Upstream error ${upstreamRes.statusCode}` }));
         });
 
         upstreamRes.on('error', err => {
           console.warn('[OTA UPSTREAM RES ERROR]', err.message);
+          otaNowCache.lastError = `Connection interrupted: ${err.message}`;
+          otaNowCache.backoffUntil = Date.now() + 15000;
           if (res.headersSent) return;
           if (otaNowCache.data) {
             res.setHeader('X-Cache', 'STALE-OFFLINE');
@@ -1080,12 +1169,14 @@ async function handleOtaApi(req, res, pathname, query) {
             return res.end(JSON.stringify(otaNowCache.data));
           }
           res.writeHead(502);
-          res.end(JSON.stringify({ error: `Connection interrupted: ${err.message}` }));
+          res.end(JSON.stringify({ error: otaNowCache.lastError }));
         });
       });
 
       upstreamReq.on('error', err => {
         console.warn('[OTA UPSTREAM ERROR]', err.message);
+        otaNowCache.lastError = `Could not connect to aprsota.org: ${err.message}`;
+        otaNowCache.backoffUntil = Date.now() + 15000;
         if (res.headersSent) return;
         if (otaNowCache.data) {
           res.setHeader('X-Cache', 'STALE-OFFLINE');
@@ -1093,7 +1184,7 @@ async function handleOtaApi(req, res, pathname, query) {
           return res.end(JSON.stringify(otaNowCache.data));
         }
         res.writeHead(502);
-        res.end(JSON.stringify({ error: `Could not connect to aprsota.org: ${err.message}` }));
+        res.end(JSON.stringify({ error: otaNowCache.lastError }));
       });
 
       upstreamReq.on('timeout', () => {
@@ -1114,7 +1205,8 @@ async function handleOtaApi(req, res, pathname, query) {
   // Operator Info & Live Op status: GET /api/ota/operators/:callsign
   const operatorMatch = pathname.match(/^\/api\/ota\/operators\/([A-Za-z0-9_-]+)$/);
   if (operatorMatch) {
-    const opCall = operatorMatch[1].toUpperCase();
+    // Strip SSID per APRS OTA API v1 spec (SSID forms 301 to canonical base call)
+    const opCall = operatorMatch[1].toUpperCase().split('-')[0];
     if (isMock) {
       res.writeHead(200);
       return res.end(JSON.stringify({
@@ -1207,8 +1299,10 @@ async function handleOtaClient(req, res, pathname) {
     const hasToken = Boolean(token && token.length > 0);
     const masked = hasToken ? (token.substring(0, 8) + '...' + token.slice(-4)) : '';
 
-    if (hasToken && !otaClientCache.name && !isMock) {
-      await verifyOtaToken(token);
+    let verified = false;
+    if (hasToken && !isMock) {
+      const check = await verifyOtaToken(token);
+      verified = check.valid;
     }
 
     let opsCount = 0;
@@ -1223,8 +1317,10 @@ async function handleOtaClient(req, res, pathname) {
     res.writeHead(200);
     return res.end(JSON.stringify({
       configured: hasToken,
+      verified: isMock ? false : verified,
       token_preview: masked,
-      client_name: otaClientCache.name || (hasToken ? 'APRSOTA Client' : null),
+      client_name: verified ? otaClientCache.name : null,
+      last_error: otaNowCache.lastError || (hasToken && !isMock && !verified ? otaClientCache.error : null),
       bot_callsign: (config.bot_callsign || 'APRSOTA').toUpperCase(),
       last_sync: otaNowCache.timestamp ? new Date(otaNowCache.timestamp).toISOString() : null,
       ops_count: opsCount,
@@ -1239,26 +1335,30 @@ async function handleOtaClient(req, res, pathname) {
       const updates = {};
       if (typeof payload.aprsota_token === 'string') {
         updates.aprsota_token = payload.aprsota_token.trim();
-        otaClientCache.token = null;
-        otaClientCache.name = null;
+        otaClientCache = { token: null, valid: false, name: null, error: null, timestamp: 0 };
       }
       if (typeof payload.bot_callsign === 'string' && payload.bot_callsign.trim()) {
         updates.bot_callsign = payload.bot_callsign.trim().toUpperCase();
       }
 
       const saved = saveConfig(updates);
-      // Reset cache timestamp to force fresh fetch
+      // Reset cache & backoff to force fresh fetch
       otaNowCache.timestamp = 0;
+      otaNowCache.backoffUntil = 0;
+      otaNowCache.lastError = null;
 
+      let check = { valid: false, name: null, error: null };
       if (saved.aprsota_token && !isMock) {
-        await verifyOtaToken(saved.aprsota_token);
+        check = await verifyOtaToken(saved.aprsota_token);
       }
 
       res.writeHead(200);
       return res.end(JSON.stringify({
         status: 'ok',
         configured: Boolean(saved.aprsota_token),
-        client_name: otaClientCache.name || null,
+        verified: check.valid,
+        client_name: check.valid ? check.name : null,
+        last_error: check.error || null,
         bot_callsign: saved.bot_callsign || 'APRSOTA'
       }));
     } catch (err) {
